@@ -23,8 +23,8 @@ function compareVersions(a, b) {
   return 0;
 }
 
-async function apiFetch(endpoint, attempt = 1) {
-  const res = await fetch(`${API_BASE}${endpoint}`, { headers });
+async function apiFetch(endpoint, init = {}, attempt = 1) {
+  const res = await fetch(`${API_BASE}${endpoint}`, { headers, ...init });
   if (!res.ok) {
     if (res.status === 404) return null;
     // 429, 5xx and secondary rate limits (403 with retry-after) are GitHub shedding
@@ -32,7 +32,7 @@ async function apiFetch(endpoint, attempt = 1) {
     const retryAfter = Number(res.headers.get('retry-after'));
     if ((res.status === 429 || res.status >= 500 || retryAfter) && attempt < 4) {
       await new Promise(r => setTimeout(r, 1000 * (retryAfter || 2 * attempt)));
-      return apiFetch(endpoint, attempt + 1);
+      return apiFetch(endpoint, init, attempt + 1);
     }
     // GitHub returns 403 for permission errors, primary rate limits and secondary
     // rate limits alike, and statusText is empty over HTTP/2. The body and the
@@ -47,17 +47,6 @@ async function apiFetch(endpoint, attempt = 1) {
     throw new Error(`GitHub API ${res.status} for ${endpoint}\n  ${meta}\n  ${body.slice(0, 300)}`);
   }
   return res.json();
-}
-
-// The search API allows only ~30 requests/minute, far below the core limit, so
-// firing every repo's search concurrently 403s most of them. Serialize them with
-// spacing instead.
-let searchQueue = Promise.resolve();
-function searchFetch(endpoint) {
-  const result = searchQueue.then(() => apiFetch(endpoint));
-  const gap = () => new Promise(r => setTimeout(r, 2100));
-  searchQueue = result.then(gap, gap);
-  return result;
 }
 
 async function fetchAllRepos() {
@@ -142,15 +131,26 @@ async function fetchLatestRelease(repo) {
   };
 }
 
-async function fetchIssueCounts(repo) {
-  const [open, closed] = await Promise.all([
-    searchFetch(`/search/issues?q=repo:${ORG}/${repo}+type:issue+state:open&per_page=1`),
-    searchFetch(`/search/issues?q=repo:${ORG}/${repo}+type:issue+state:closed&per_page=1`),
-  ]);
-  return {
-    open: open?.total_count ?? 0,
-    closed: closed?.total_count ?? 0,
-  };
+// Issue and PR counts for every repo in one GraphQL query. The search API took
+// three calls per repo, serialized at its 30/minute limit, and still tripped
+// GitHub's secondary rate limit. nodes() accepts at most 100 ids.
+async function fetchCounts(repos) {
+  const query = `query($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Repository {
+        name
+        openIssues: issues(states: OPEN) { totalCount }
+        closedIssues: issues(states: CLOSED) { totalCount }
+        openPRs: pullRequests(states: OPEN) { totalCount }
+      }
+    }
+  }`;
+  const { data, errors } = await apiFetch('/graphql', {
+    method: 'POST',
+    body: JSON.stringify({ query, variables: { ids: repos.map(r => r.node_id) } }),
+  });
+  if (errors) throw new Error(`GraphQL: ${JSON.stringify(errors)}`);
+  return data.nodes;
 }
 
 async function fetchRegistryVersion(repoName) {
@@ -195,16 +195,11 @@ async function fetchCoverage(repoName) {
   }
 }
 
-async function fetchPRCounts(repo) {
-  const data = await searchFetch(`/search/issues?q=repo:${ORG}/${repo}+type:pr+state:open&per_page=1`);
-  return { open: data?.total_count ?? 0 };
-}
-
 async function fetchPendingRegistrations() {
   // Search for open PRs in JuliaRegistries/General mentioning the org
   let data;
   try {
-    data = await searchFetch(
+    data = await apiFetch(
       `/search/issues?q=repo:JuliaRegistries/General+type:pr+state:open+${ORG}&per_page=100`
     );
   } catch (err) {
@@ -240,7 +235,7 @@ async function main() {
   console.log(`After filtering: ${repos.length} repos (${allRepos.length - repos.length} excluded)`);
 
   // Fetch all supplementary data in parallel
-  const [workflowResults, releaseResults, issueResults, registryResults, coverageResults, prResults, pendingRegs] = await Promise.all([
+  const [workflowResults, releaseResults, registryResults, coverageResults, counts, pendingRegs] = await Promise.all([
     Promise.allSettled(
       repos.map(repo =>
         fetchWorkflowRuns(repo.name, repo.default_branch || 'main')
@@ -255,12 +250,6 @@ async function main() {
     ),
     Promise.allSettled(
       repos.map(repo =>
-        fetchIssueCounts(repo.name)
-          .then(counts => ({ name: repo.name, counts }))
-      )
-    ),
-    Promise.allSettled(
-      repos.map(repo =>
         fetchRegistryVersion(repo.name)
           .then(reg => ({ name: repo.name, reg }))
       )
@@ -271,12 +260,7 @@ async function main() {
           .then(pct => ({ name: repo.name, pct }))
       )
     ),
-    Promise.allSettled(
-      repos.map(repo =>
-        fetchPRCounts(repo.name)
-          .then(counts => ({ name: repo.name, counts }))
-      )
-    ),
+    fetchCounts(repos),
     fetchPendingRegistrations(),
   ]);
 
@@ -284,7 +268,7 @@ async function main() {
   // rejections. Any of them fails the build, leaving the last complete deploy up:
   // tolerating a fraction once published a dashboard with no registry versions.
   // Coverage is excluded: it returns null on failure by design.
-  const settled = [workflowResults, releaseResults, issueResults, registryResults, prResults].flat();
+  const settled = [workflowResults, releaseResults, registryResults].flat();
   const rejected = settled.filter(r => r.status === 'rejected');
   if (rejected.length > 0) {
     console.error(`Refusing to publish incomplete data: ${rejected.length}/${settled.length} fetches failed`);
@@ -307,10 +291,10 @@ async function main() {
   }
 
   const issue_counts = {};
-  for (const result of issueResults) {
-    if (result.status === 'fulfilled') {
-      issue_counts[result.value.name] = result.value.counts;
-    }
+  const pr_counts = {};
+  for (const repo of counts) {
+    issue_counts[repo.name] = { open: repo.openIssues.totalCount, closed: repo.closedIssues.totalCount };
+    pr_counts[repo.name] = { open: repo.openPRs.totalCount };
   }
 
   const registry = {};
@@ -324,13 +308,6 @@ async function main() {
   for (const result of coverageResults) {
     if (result.status === 'fulfilled' && result.value.pct != null) {
       coverage[result.value.name] = result.value.pct;
-    }
-  }
-
-  const pr_counts = {};
-  for (const result of prResults) {
-    if (result.status === 'fulfilled') {
-      pr_counts[result.value.name] = result.value.counts;
     }
   }
 
